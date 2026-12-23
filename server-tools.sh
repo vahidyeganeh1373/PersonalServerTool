@@ -299,7 +299,9 @@ function setup_firewall() {
   # always keep the real SSH port(s) open (the port may have been changed with option 3)
   SSH_PORTS=$( { sshd -T 2>/dev/null | awk '/^port /{print $2}'; ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}'; } | sort -u )
   for p in $SSH_PORTS; do ufw allow "$p"/tcp; done
-  BLOCKED_SUBNETS=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 240.0.0.0/4 25.10.40.0/24 25.11.10.0/24 103.58.50.0/24 195.137.167.0/24 45.14.174.0/24 206.191.152.0/24 216.218.185.0/24 114.208.187.0/24 185.235.87.0/24 185.235.86.0/24 233.252.0.0/24 224.0.0.0/4 240.0.0.0/24 203.0.113.0/24 198.51.100.0/24 198.18.0.0/15 192.88.99.0/24 192.0.2.0/24 192.0.0.0/24 102.224.45.0/24)
+  # Keep Hetzner metadata reachable before blocking the link-local range.
+  ufw insert 1 allow out to 169.254.169.254 port 80 proto tcp
+  BLOCKED_SUBNETS=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 240.0.0.0/4 25.10.40.0/24 25.11.10.0/24 103.58.50.0/24 195.137.167.0/24 45.14.174.0/24 206.191.152.0/24 216.218.185.0/24 114.208.187.0/24 185.235.87.0/24 185.235.86.0/24 224.0.0.0/4 203.0.113.0/24 198.51.100.0/24 198.18.0.0/15 192.88.99.0/24 192.0.2.0/24 192.0.0.0/24 102.224.45.0/24)
   for subnet in "${BLOCKED_SUBNETS[@]}"; do ufw deny out from any to "$subnet"; done
   echo "y" | sudo ufw enable
   read -n 1 -s -r -p $'\033[1;35m\n[✓] Done. Press any key to return\033[0m'
@@ -310,13 +312,12 @@ function optimize_network() {
   echo -e "\n${YELLOW}[*] Optimizing Network...${NC}"
   # key=value  (values are chosen for a tunnel/proxy server with ~100 users, see notes in the changelog)
   local settings=(
-    "net.ipv4.tcp_no_metrics_save=1"
     "net.ipv4.tcp_syncookies=1"
     "net.core.default_qdisc=fq"
     "net.ipv4.tcp_congestion_control=bbr"
     "net.ipv4.tcp_max_syn_backlog=8192"
     "net.core.somaxconn=16384"
-    "net.core.netdev_max_backlog=16384"
+    "net.core.netdev_max_backlog=8192"
     "net.ipv4.tcp_fastopen=0"
     "net.ipv4.tcp_tw_reuse=1"
     "net.ipv4.tcp_mtu_probing=1"
@@ -324,8 +325,6 @@ function optimize_network() {
     "net.ipv4.tcp_keepalive_time=30"
     "net.ipv4.tcp_keepalive_intvl=10"
     "net.ipv4.tcp_keepalive_probes=6"
-    "net.ipv4.tcp_notsent_lowat=131072"
-    "net.ipv4.tcp_fin_timeout=15"
     "net.core.rmem_max=16777216"
     "net.core.wmem_max=16777216"
     "net.ipv4.tcp_rmem=4096 87380 16777216"
