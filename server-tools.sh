@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.4.0"
+VERSION="0.4.1"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 
 # Colors
@@ -1984,6 +1984,147 @@ HAPCFG
   fi
 }
 
+# Writes /root/node_probe.py and installs it as a service (used by Full Server Config)
+function node_probe_install() {
+  cat > /root/node_probe.py <<'NODEPROBE'
+#!/usr/bin/env python3
+"""Node probe: a tiny HTTP server that serves 1 MB of random data (for the bot's "Node test").
+No dependencies (python3 only).
+
+Install on each node (one command, as root):
+    sudo python3 node_probe.py --install            # default port 8081
+    sudo python3 node_probe.py --install --port 3030
+
+Remove:
+    sudo python3 node_probe.py --uninstall
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SIZE = 1024 * 1024
+DATA = os.urandom(SIZE)
+LIMIT, WINDOW = 20, 60          # per client IP: 20 downloads per minute (so nobody can abuse the bandwidth)
+_hits: dict[str, list[float]] = {}
+_lock = threading.Lock()
+UNIT = "/etc/systemd/system/psgbot-probe.service"
+TARGET = "/opt/psgbot-probe/node_probe.py"
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path.split("?")[0] != "/t":
+            self.send_response(404)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        ip, now = self.client_address[0], time.time()
+        with _lock:
+            lst = [t for t in _hits.get(ip, []) if now - t < WINDOW]
+            ok = len(lst) < LIMIT
+            if ok:
+                lst.append(now)
+            _hits[ip] = lst
+        if not ok:
+            self.send_response(429)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(SIZE))
+        self.end_headers()
+        try:
+            self.wfile.write(DATA)
+        except OSError:
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+def serve(port: int):
+    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+
+
+def install(port: int):
+    if os.geteuid() != 0:
+        sys.exit("Run as root: sudo python3 node_probe.py --install")
+    import socket
+    subprocess.run(["systemctl", "stop", "psgbot-probe"], check=False)  # نسخه‌ی قبلیِ خودمان پورت را آزاد کند
+    t = socket.socket()
+    try:
+        t.bind(("0.0.0.0", port))
+    except OSError:
+        sys.exit(f"Port {port} is already in use on this server. See who uses it:  ss -ltnp | grep :{port}\n"
+                 f"Pick a free port, e.g.:  sudo python3 {os.path.basename(__file__)} --install --port 8082")
+    finally:
+        t.close()
+    os.makedirs(os.path.dirname(TARGET), exist_ok=True)
+    shutil.copy(os.path.abspath(__file__), TARGET)
+    open(UNIT, "w").write(
+        "[Unit]\nDescription=psgbot node probe\nAfter=network.target\n\n[Service]\n"
+        f"ExecStart=/usr/bin/python3 {TARGET} --port {port}\nRestart=always\nNoNewPrivileges=true\n\n"
+        "[Install]\nWantedBy=multi-user.target\n"
+    )
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", "psgbot-probe"], check=True)
+    subprocess.run(["systemctl", "restart", "psgbot-probe"], check=True)
+    if shutil.which("ufw"):
+        subprocess.run(["ufw", "allow", f"{port}/tcp"], check=False)
+    print(f"OK: node probe is running on port {port} (open this TCP port in your provider's firewall too).")
+    print(f"Check on this server:  curl -s -o /dev/null -w '%{{size_download}}\\n' http://127.0.0.1:{port}/t   (should print 1048576)")
+
+
+def uninstall():
+    subprocess.run(["systemctl", "disable", "--now", "psgbot-probe"], check=False)
+    for p in (UNIT, TARGET):
+        if os.path.exists(p):
+            os.remove(p)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    print("removed.")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8081)
+    ap.add_argument("--install", action="store_true")
+    ap.add_argument("--uninstall", action="store_true")
+    a = ap.parse_args()
+    if a.install:
+        install(a.port)
+    elif a.uninstall:
+        uninstall()
+    else:
+        serve(a.port)
+NODEPROBE
+  command -v python3 >/dev/null 2>&1 || apt-get install -y python3
+  python3 /root/node_probe.py --install
+}
+
 # --- 14. Full Server Config ---
 function full_server_config() {
   echo -e "\n${YELLOW}[*] Step 1: Updating & Upgrading...${NC}"
@@ -2037,6 +2178,13 @@ function full_server_config() {
     echo -e "${GREEN}[✓] MSS set to 1250${NC}"
   else
     echo -e "${RED}[!] Could not set MSS${NC}"
+  fi
+
+  echo -e "\n${YELLOW}[*] Step 12: Installing Node Probe...${NC}"
+  if node_probe_install; then
+    echo -e "${GREEN}[✓] Node Probe installed (/root/node_probe.py)${NC}"
+  else
+    echo -e "${RED}[!] Node Probe installation failed${NC}"
   fi
 
   read -n 1 -s -r -p $'\nPress any key to return...'
