@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.3.9"
+VERSION="0.4.0"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 
 # Colors
@@ -2029,6 +2029,14 @@ function full_server_config() {
     haproxy_write_config
   else
     echo -e "${RED}[!] HAProxy installation failed${NC}"
+  fi
+
+  echo -e "\n${YELLOW}[*] Step 11: Setting MSS to 1250...${NC}"
+  # MSS clamp only (interface MTU is not changed); stays after reboot
+  if mss_install_local 1250; then
+    echo -e "${GREEN}[✓] MSS set to 1250${NC}"
+  else
+    echo -e "${RED}[!] Could not set MSS${NC}"
   fi
 
   read -n 1 -s -r -p $'\nPress any key to return...'
