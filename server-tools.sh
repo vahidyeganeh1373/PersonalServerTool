@@ -668,7 +668,7 @@ function lena_tunnel() {
 }
 
 # --- 12. Waterwall Tunnel ---
-WW_VERSION="${WW_VERSION:-v1.5.2}"
+WW_VERSION="${WW_VERSION:-v1.6.4}"
 WW_DIR="${WW_DIR:-/opt/waterwall}"
 WW_SERVICE="${WW_SERVICE:-/etc/systemd/system/waterwall.service}"
 WW_URL="https://github.com/radkesvat/WaterWall/releases/download/${WW_VERSION}/Waterwall-linux-clang-x64.zip"
