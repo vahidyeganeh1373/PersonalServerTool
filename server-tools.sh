@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.4.1"
+VERSION="0.4.2"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 
 # Colors
@@ -2129,7 +2129,7 @@ NODEPROBE
 function full_server_config() {
   echo -e "\n${YELLOW}[*] Step 1: Updating & Upgrading...${NC}"
   # noninteractive: don't stop on package questions, keep existing config files
-  if ! { apt update && DEBIAN_FRONTEND=noninteractive apt -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade; }; then
+  if ! { apt update && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFOLD=1 apt -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade; }; then
     echo -e "${RED}[!] apt update/upgrade failed. Full Server Config stopped.${NC}"
     read -n 1 -s -r -p $'\nPress any key to return...'
     return 1
