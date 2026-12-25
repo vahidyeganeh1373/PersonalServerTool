@@ -10,6 +10,31 @@ BLUE='\033[1;34m'
 CYAN='\033[1;36m'
 NC='\033[0m'
 
+# adds the assets volume under the service's "volumes:" list, matching its indentation
+function pg_add_assets_volume() {
+  local f="${1:-/opt/pg-node/docker-compose.yml}" tmp
+  if grep -q "/var/lib/pg-node/assets" "$f"; then
+    echo -e "${CYAN}[!] Assets Already Exists In Docker-Compose.yml ${NC}"; return 0
+  fi
+  tmp=$(mktemp)
+  if awk -v vol="/var/lib/pg-node/assets:/usr/local/share/xray" '
+      !done && pending {
+        if ($0 ~ /^[[:space:]]*(#.*)?$/) { print; next }
+        if ($0 ~ /^[[:space:]]*- /) { match($0, /^[[:space:]]*/); ind = substr($0, 1, RLENGTH) }
+        else ind = key "  "
+        print ind "- " vol; done = 1
+      }
+      { print }
+      !done && /^[[:space:]]+volumes:[[:space:]]*$/ { match($0, /^[[:space:]]*/); key = substr($0, 1, RLENGTH); pending = 1 }
+      END { if (!done && pending) { print key "  - " vol; done = 1 }; exit !done }
+    ' "$f" > "$tmp"; then
+    cat "$tmp" > "$f"; echo -e "${GREEN}[✓] Assets volume added to yaml.${NC}"
+  else
+    echo -e "${RED}[!] No 'volumes:' section found. Add it manually: /var/lib/pg-node/assets:/usr/local/share/xray${NC}"
+  fi
+  rm -f "$tmp"
+}
+
 # --- 9. Pasarguard Node Function ---
 function pasarguard_node_menu() {
   while true; do
@@ -39,10 +64,7 @@ function pasarguard_node_menu() {
         
         echo -e "${YELLOW}[*] Modifying Docker-Compose.yml... ${NC}"
         if [ -f /opt/pg-node/docker-compose.yml ]; then
-            if ! grep -q "/var/lib/pg-node/assets" /opt/pg-node/docker-compose.yml; then
-                sudo sed -i '/volumes:/a \      - /var/lib/pg-node/assets:/usr/local/share/xray' /opt/pg-node/docker-compose.yml
-                echo -e "${GREEN}[✓] Assets volume added to yaml.${NC}"
-            fi
+            pg_add_assets_volume
         fi
         
         echo -e "${YELLOW}[*] Restarting Pg-Node... ${NC}"
@@ -62,12 +84,7 @@ function pasarguard_node_menu() {
         
         echo -e "${YELLOW}[*] Checking Configuration...${NC}"
         if [ -f /opt/pg-node/docker-compose.yml ]; then
-            if ! grep -q "/var/lib/pg-node/assets" /opt/pg-node/docker-compose.yml; then
-                echo "      - /var/lib/pg-node/assets:/usr/local/share/xray" >> /opt/pg-node/docker-compose.yml
-                echo -e "${GREEN}[✓] Assets Added To Docker-Compose.yml ${NC}"
-            else
-                echo -e "${CYAN}[!] Assets Already Exists In Docker-Compose.yml ${NC}"
-            fi
+            pg_add_assets_volume
             
             echo -e "${YELLOW}[!] Opening Nano For Final Check... (Save and Exit) ${NC}"
             sleep 2
@@ -177,7 +194,7 @@ ExecStart=/usr/bin/ssh -N \\
     -o "StrictHostKeyChecking=no" \\
     -o "UserKnownHostsFile=/dev/null" \\
     -o "FingerprintHash=sha256" \\
-    -o "Cipher=${SELECTED_CIPHER}" \\
+    -o "Ciphers=${SELECTED_CIPHER}" \\
     -o "Compression=no" \\
     -o "KbdInteractiveAuthentication=no" \\
     -o "PreferredAuthentications=publickey" \\
@@ -188,7 +205,6 @@ ExecStart=/usr/bin/ssh -N \\
     -o "ExitOnForwardFailure=yes" \\
     -o "IPQoS=throughput" \\
     -p ${REMOTE_SSH_PORT} -L 0.0.0.0:${CONFIG_PORT}:127.0.0.1:${CONFIG_PORT} root@${FOREIGN_IP}
-RuntimeMaxSec=3600    
 Restart=always
 RestartSec=3
 
@@ -367,7 +383,8 @@ function optimize_network() {
 
 function change_ssh_port() {
     echo -e "\n${YELLOW}[*] Changing SSH Port... ${NC}"
-    read -p "Enter New SSH Port: " NEW_PORT
+    local NEW_PORT="$1"   # optional: port passed by Full Server Config
+    [ -n "$NEW_PORT" ] || read -p "Enter New SSH Port: " NEW_PORT
 
     if [[ "$NEW_PORT" =~ ^[0-9]+$ ]] && [ "$NEW_PORT" -gt 0 ] && [ "$NEW_PORT" -le 65535 ]; then
 
@@ -381,7 +398,15 @@ function change_ssh_port() {
 
         sed -i '/^Port /d' /etc/ssh/sshd_config
         sed -i '/^#Port /d' /etc/ssh/sshd_config
-        echo "Port $NEW_PORT" >> /etc/ssh/sshd_config
+        # insert at the top: a line appended at the end could land inside a Match block
+        sed -i "1i Port $NEW_PORT" /etc/ssh/sshd_config
+
+        mkdir -p /run/sshd
+        if ! sshd -t; then
+            echo -e "${RED}[!] sshd config test failed. SSH was not restarted.${NC}"
+            [ -n "$1" ] || read -n 1 -s -r -p $'\nPress any key to return...'
+            return 1
+        fi
 
         echo -e "${YELLOW}[*] Disabling ssh.socket (if present)...${NC}"
         if systemctl list-unit-files | grep -q "^ssh.socket"; then
@@ -404,7 +429,7 @@ function change_ssh_port() {
         echo -e "${RED}[!] Invalid Input. Please Enter a Valid Port Number ${NC}"
     fi
     
-    read -n 1 -s -r -p $'\nPress any key to return...'
+    [ -n "$1" ] || read -n 1 -s -r -p $'\nPress any key to return...'
 }
 
 function enable_root_login() {
@@ -1825,6 +1850,190 @@ function mtu_tool_menu() {
   done
 }
 
+# HAProxy config used by Full Server Config (validated before it replaces the current one)
+function haproxy_write_config() {
+  local conf=/etc/haproxy/haproxy.cfg tmp
+  tmp=$(mktemp)
+  cat > "$tmp" <<'HAPCFG'
+global
+	log /dev/log	local0
+	log /dev/log	local1 notice
+	chroot /var/lib/haproxy
+	stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+	stats timeout 30s
+	user haproxy
+	group haproxy
+	daemon
+        maxconn 50000
+	# Default SSL material locations
+
+	ca-base /etc/ssl/certs
+	crt-base /etc/ssl/private
+
+	# See: https://ssl-config.mozilla.org/#server=haproxy&server-version=2.0.3&config=intermediate
+        ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384
+        ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
+        ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+
+defaults
+	log	global
+	mode	http
+	option	tcplog
+	option	dontlognull
+        option  clitcpka
+        option  srvtcpka
+        timeout connect 5s
+        timeout client  1h
+        timeout server  1h
+        timeout tunnel  1h
+        timeout client-fin 30s
+        timeout server-fin 30s
+	errorfile 400 /etc/haproxy/errors/400.http
+	errorfile 403 /etc/haproxy/errors/403.http
+	errorfile 408 /etc/haproxy/errors/408.http
+	errorfile 500 /etc/haproxy/errors/500.http
+	errorfile 502 /etc/haproxy/errors/502.http
+	errorfile 503 /etc/haproxy/errors/503.http
+	errorfile 504 /etc/haproxy/errors/504.http
+listen front
+ mode tcp
+ bind *:443
+
+ tcp-request inspect-delay 5s
+ tcp-request content accept if { req_ssl_hello_type 1 }
+ use_backend panel if { req.ssl_sni -m end api.mrmobileyzd.ir }
+ use_backend tcpreality if { req.ssl_sni -m end aparat.com }
+ use_backend httpupgradetlscdn if { req.ssl_sni -m end assets.parnianmobileyazd.ir }
+ use_backend wstls if { req.ssl_sni -m end cdn.soft98-benyamin.ir } or { req.ssl_sni -m end thumbnailnx.parnianmobileyazd.ir }
+ use_backend xhttpreality if { req.ssl_sni -m end images.google.com }
+ use_backend tcprealitytwo if { req.ssl_sni -m end sesyap.com.tr }
+ use_backend tcprealitythree if { req.ssl_sni -m end www.apple.com }
+ use_backend xhttptlscdn if { req.ssl_sni -m end api.aln3.ir }
+ use_backend wstlscdnworker if { req.ssl_sni -m end parnianmobileyazdworker.pages.dev }
+ use_backend grpctls if { req.ssl_sni -m end apiv1.parnianmobileyazd.ir }
+ default_backend fallback
+
+backend panel
+ mode tcp
+ server srv1 127.0.0.1:10000
+
+backend tcpreality
+ mode tcp
+ server srv1 127.0.0.1:11000
+
+backend httpupgradetlscdn
+ mode tcp
+ server srv1 127.0.0.1:11100
+
+backend wstls
+ mode tcp
+ server srv1 127.0.0.1:11200
+
+backend xhttpreality
+ mode tcp
+ server srv1 127.0.0.1:11300
+
+backend tcprealitytwo
+ mode tcp
+ server srv1 127.0.0.1:11400
+
+backend tcprealitythree
+ mode tcp
+ server srv1 127.0.0.1:11500
+
+backend xhttptlscdn
+ mode tcp
+ server srv1 127.0.0.1:11600
+
+backend wstlscdnworker
+ mode tcp
+ server srv1 127.0.0.1:11700
+
+backend grpctls
+ mode tcp
+ server srv1 127.0.0.1:11800
+
+backend fallback
+ mode tcp
+ server srv1 127.0.0.1:13000
+
+listen subfront
+ mode tcp
+ bind *:8000
+
+ tcp-request inspect-delay 5s
+ tcp-request content accept if { req_ssl_hello_type 1 }
+
+ use_backend sub if { req.ssl_sni -m end api.mrmobileyzd.ir }
+
+backend sub
+ mode tcp
+ server srv1 127.0.0.1:10000
+HAPCFG
+  if ! haproxy -c -f "$tmp"; then
+    echo -e "${RED}[!] HAProxy config is invalid. $conf was not changed.${NC}"
+    rm -f "$tmp"; return 1
+  fi
+  [ -f "$conf" ] && [ ! -f "$conf.orig" ] && cp "$conf" "$conf.orig"
+  install -m 644 "$tmp" "$conf"; rm -f "$tmp"
+  systemctl enable haproxy >/dev/null 2>&1
+  if systemctl restart haproxy; then
+    echo -e "${GREEN}[✓] HAProxy configured and restarted${NC}"
+  else
+    echo -e "${RED}[!] HAProxy failed to start. Check: journalctl -u haproxy -n 30${NC}"
+  fi
+}
+
+# --- 14. Full Server Config ---
+function full_server_config() {
+  echo -e "\n${YELLOW}[*] Step 1: Updating & Upgrading...${NC}"
+  # noninteractive: don't stop on package questions, keep existing config files
+  if ! { apt update && DEBIAN_FRONTEND=noninteractive apt -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade; }; then
+    echo -e "${RED}[!] apt update/upgrade failed. Full Server Config stopped.${NC}"
+    read -n 1 -s -r -p $'\nPress any key to return...'
+    return 1
+  fi
+
+  echo -e "\n${YELLOW}[*] Step 2: Loading nf_conntrack...${NC}"
+  modprobe nf_conntrack || echo -e "${RED}[!] modprobe nf_conntrack failed${NC}"
+  lsmod | grep nf_conntrack || echo -e "${RED}[!] nf_conntrack is not listed in lsmod${NC}"
+
+  echo -e "\n${YELLOW}[*] Step 3: Loading nf_conntrack on every boot...${NC}"
+  echo "nf_conntrack" > /etc/modules-load.d/conntrack.conf && echo -e "${GREEN}[✓] /etc/modules-load.d/conntrack.conf saved${NC}"
+
+  echo -e "\n${YELLOW}[*] Step 4: Applying sysctl settings...${NC}"
+  sysctl --system
+
+  echo -e "\n${YELLOW}[*] Step 5: Checking systemd-modules-load...${NC}"
+  systemctl status systemd-modules-load --no-pager
+
+  echo -e "\n${YELLOW}[*] Step 6: Writing network settings to /etc/sysctl.conf...${NC}"
+  # same values as menu option 2: no duplicates, different values get replaced
+  optimize_network
+
+  echo -e "\n${YELLOW}[*] Step 7: Changing SSH port to 57160...${NC}"
+  change_ssh_port 57160
+
+  echo -e "\n${YELLOW}[*] Step 8: Setting root password...${NC}"
+  if echo 'root:1982Gonzoi!@#' | chpasswd; then
+    echo -e "${GREEN}[✓] Root password changed${NC}"
+  else
+    echo -e "${RED}[!] Could not change root password${NC}"
+  fi
+
+  echo -e "\n${YELLOW}[*] Step 9: Installing HAProxy...${NC}"
+  if DEBIAN_FRONTEND=noninteractive apt install -y haproxy; then
+    echo -e "${GREEN}[✓] HAProxy installed${NC}"
+
+    echo -e "\n${YELLOW}[*] Step 10: Writing HAProxy config...${NC}"
+    haproxy_write_config
+  else
+    echo -e "${RED}[!] HAProxy installation failed${NC}"
+  fi
+
+  read -n 1 -s -r -p $'\nPress any key to return...'
+}
+
 # --- Main Menu ---
 function main_menu() {
   while true; do
@@ -1849,6 +2058,7 @@ function main_menu() {
     echo -e "${CYAN}11)${NC} Change DNS"
     echo -e "${CYAN}12)${NC} Waterwall Tunnel (New)"
     echo -e "${CYAN}13)${NC} MTU Test + MSS Clamp"
+    echo -e "${CYAN}14)${NC} Full Server Config"
     echo -e "${CYAN}0)${NC} Exit"
     echo ""
     echo -e "${YELLOW}===========================================${NC}"
@@ -1870,6 +2080,7 @@ function main_menu() {
       11) change_dns ;;
       12) waterwall_menu ;;
       13) mtu_tool_menu ;;
+      14) full_server_config ;;
       0) exit 0 ;;
       *) echo "Invalid option"; sleep 1 ;;
     esac
