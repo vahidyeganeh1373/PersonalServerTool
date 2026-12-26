@@ -10,6 +10,31 @@ BLUE='\033[1;34m'
 CYAN='\033[1;36m'
 NC='\033[0m'
 
+# adds the assets volume under the service's "volumes:" list, matching its indentation
+function pg_add_assets_volume() {
+  local f="${1:-/opt/pg-node/docker-compose.yml}" tmp
+  if grep -q "/var/lib/pg-node/assets" "$f"; then
+    echo -e "${CYAN}[!] Assets Already Exists In Docker-Compose.yml ${NC}"; return 0
+  fi
+  tmp=$(mktemp)
+  if awk -v vol="/var/lib/pg-node/assets:/usr/local/share/xray" '
+      !done && pending {
+        if ($0 ~ /^[[:space:]]*(#.*)?$/) { print; next }
+        if ($0 ~ /^[[:space:]]*- /) { match($0, /^[[:space:]]*/); ind = substr($0, 1, RLENGTH) }
+        else ind = key "  "
+        print ind "- " vol; done = 1
+      }
+      { print }
+      !done && /^[[:space:]]+volumes:[[:space:]]*$/ { match($0, /^[[:space:]]*/); key = substr($0, 1, RLENGTH); pending = 1 }
+      END { if (!done && pending) { print key "  - " vol; done = 1 }; exit !done }
+    ' "$f" > "$tmp"; then
+    cat "$tmp" > "$f"; echo -e "${GREEN}[✓] Assets volume added to yaml.${NC}"
+  else
+    echo -e "${RED}[!] No 'volumes:' section found. Add it manually: /var/lib/pg-node/assets:/usr/local/share/xray${NC}"
+  fi
+  rm -f "$tmp"
+}
+
 # --- 9. Pasarguard Node Function ---
 function pasarguard_node_menu() {
   while true; do
@@ -39,10 +64,7 @@ function pasarguard_node_menu() {
         
         echo -e "${YELLOW}[*] Modifying Docker-Compose.yml... ${NC}"
         if [ -f /opt/pg-node/docker-compose.yml ]; then
-            if ! grep -q "/var/lib/pg-node/assets" /opt/pg-node/docker-compose.yml; then
-                sudo sed -i '/volumes:/a \      - /var/lib/pg-node/assets:/usr/local/share/xray' /opt/pg-node/docker-compose.yml
-                echo -e "${GREEN}[✓] Assets volume added to yaml.${NC}"
-            fi
+            pg_add_assets_volume
         fi
         
         echo -e "${YELLOW}[*] Restarting Pg-Node... ${NC}"
@@ -62,12 +84,7 @@ function pasarguard_node_menu() {
         
         echo -e "${YELLOW}[*] Checking Configuration...${NC}"
         if [ -f /opt/pg-node/docker-compose.yml ]; then
-            if ! grep -q "/var/lib/pg-node/assets" /opt/pg-node/docker-compose.yml; then
-                echo "      - /var/lib/pg-node/assets:/usr/local/share/xray" >> /opt/pg-node/docker-compose.yml
-                echo -e "${GREEN}[✓] Assets Added To Docker-Compose.yml ${NC}"
-            else
-                echo -e "${CYAN}[!] Assets Already Exists In Docker-Compose.yml ${NC}"
-            fi
+            pg_add_assets_volume
             
             echo -e "${YELLOW}[!] Opening Nano For Final Check... (Save and Exit) ${NC}"
             sleep 2
@@ -177,7 +194,7 @@ ExecStart=/usr/bin/ssh -N \\
     -o "StrictHostKeyChecking=no" \\
     -o "UserKnownHostsFile=/dev/null" \\
     -o "FingerprintHash=sha256" \\
-    -o "Cipher=${SELECTED_CIPHER}" \\
+    -o "Ciphers=${SELECTED_CIPHER}" \\
     -o "Compression=no" \\
     -o "KbdInteractiveAuthentication=no" \\
     -o "PreferredAuthentications=publickey" \\
@@ -188,7 +205,6 @@ ExecStart=/usr/bin/ssh -N \\
     -o "ExitOnForwardFailure=yes" \\
     -o "IPQoS=throughput" \\
     -p ${REMOTE_SSH_PORT} -L 0.0.0.0:${CONFIG_PORT}:127.0.0.1:${CONFIG_PORT} root@${FOREIGN_IP}
-RuntimeMaxSec=3600    
 Restart=always
 RestartSec=3
 
@@ -299,7 +315,9 @@ function setup_firewall() {
   # always keep the real SSH port(s) open (the port may have been changed with option 3)
   SSH_PORTS=$( { sshd -T 2>/dev/null | awk '/^port /{print $2}'; ss -tlnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}'; } | sort -u )
   for p in $SSH_PORTS; do ufw allow "$p"/tcp; done
-  BLOCKED_SUBNETS=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 240.0.0.0/4 25.10.40.0/24 25.11.10.0/24 103.58.50.0/24 195.137.167.0/24 45.14.174.0/24 206.191.152.0/24 216.218.185.0/24 114.208.187.0/24 185.235.87.0/24 185.235.86.0/24 233.252.0.0/24 224.0.0.0/4 240.0.0.0/24 203.0.113.0/24 198.51.100.0/24 198.18.0.0/15 192.88.99.0/24 192.0.2.0/24 192.0.0.0/24 102.224.45.0/24)
+  # Keep Hetzner metadata reachable before blocking the link-local range.
+  ufw insert 1 allow out to 169.254.169.254 port 80 proto tcp
+  BLOCKED_SUBNETS=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 240.0.0.0/4 25.10.40.0/24 25.11.10.0/24 103.58.50.0/24 195.137.167.0/24 45.14.174.0/24 206.191.152.0/24 216.218.185.0/24 114.208.187.0/24 185.235.87.0/24 185.235.86.0/24 224.0.0.0/4 203.0.113.0/24 198.51.100.0/24 198.18.0.0/15 192.88.99.0/24 192.0.2.0/24 192.0.0.0/24 102.224.45.0/24)
   for subnet in "${BLOCKED_SUBNETS[@]}"; do ufw deny out from any to "$subnet"; done
   echo "y" | sudo ufw enable
   read -n 1 -s -r -p $'\033[1;35m\n[✓] Done. Press any key to return\033[0m'
@@ -310,13 +328,12 @@ function optimize_network() {
   echo -e "\n${YELLOW}[*] Optimizing Network...${NC}"
   # key=value  (values are chosen for a tunnel/proxy server with ~100 users, see notes in the changelog)
   local settings=(
-    "net.ipv4.tcp_no_metrics_save=1"
     "net.ipv4.tcp_syncookies=1"
     "net.core.default_qdisc=fq"
     "net.ipv4.tcp_congestion_control=bbr"
     "net.ipv4.tcp_max_syn_backlog=8192"
     "net.core.somaxconn=16384"
-    "net.core.netdev_max_backlog=16384"
+    "net.core.netdev_max_backlog=8192"
     "net.ipv4.tcp_fastopen=0"
     "net.ipv4.tcp_tw_reuse=1"
     "net.ipv4.tcp_mtu_probing=1"
@@ -324,12 +341,10 @@ function optimize_network() {
     "net.ipv4.tcp_keepalive_time=30"
     "net.ipv4.tcp_keepalive_intvl=10"
     "net.ipv4.tcp_keepalive_probes=6"
-    "net.ipv4.tcp_notsent_lowat=131072"
-    "net.ipv4.tcp_fin_timeout=15"
-    "net.core.rmem_max=33554432"
-    "net.core.wmem_max=33554432"
-    "net.ipv4.tcp_rmem=4096 131072 33554432"
-    "net.ipv4.tcp_wmem=4096 65536 33554432"
+    "net.core.rmem_max=16777216"
+    "net.core.wmem_max=16777216"
+    "net.ipv4.tcp_rmem=4096 87380 16777216"
+    "net.ipv4.tcp_wmem=4096 65536 16777216"
     "net.netfilter.nf_conntrack_max=262144"
     "net.netfilter.nf_conntrack_tcp_timeout_established=7200"
   )
@@ -368,7 +383,8 @@ function optimize_network() {
 
 function change_ssh_port() {
     echo -e "\n${YELLOW}[*] Changing SSH Port... ${NC}"
-    read -p "Enter New SSH Port: " NEW_PORT
+    local NEW_PORT="$1"   # optional: port passed by Full Server Config
+    [ -n "$NEW_PORT" ] || read -p "Enter New SSH Port: " NEW_PORT
 
     if [[ "$NEW_PORT" =~ ^[0-9]+$ ]] && [ "$NEW_PORT" -gt 0 ] && [ "$NEW_PORT" -le 65535 ]; then
 
@@ -382,7 +398,15 @@ function change_ssh_port() {
 
         sed -i '/^Port /d' /etc/ssh/sshd_config
         sed -i '/^#Port /d' /etc/ssh/sshd_config
-        echo "Port $NEW_PORT" >> /etc/ssh/sshd_config
+        # insert at the top: a line appended at the end could land inside a Match block
+        sed -i "1i Port $NEW_PORT" /etc/ssh/sshd_config
+
+        mkdir -p /run/sshd
+        if ! sshd -t; then
+            echo -e "${RED}[!] sshd config test failed. SSH was not restarted.${NC}"
+            [ -n "$1" ] || read -n 1 -s -r -p $'\nPress any key to return...'
+            return 1
+        fi
 
         echo -e "${YELLOW}[*] Disabling ssh.socket (if present)...${NC}"
         if systemctl list-unit-files | grep -q "^ssh.socket"; then
@@ -405,7 +429,7 @@ function change_ssh_port() {
         echo -e "${RED}[!] Invalid Input. Please Enter a Valid Port Number ${NC}"
     fi
     
-    read -n 1 -s -r -p $'\nPress any key to return...'
+    [ -n "$1" ] || read -n 1 -s -r -p $'\nPress any key to return...'
 }
 
 function enable_root_login() {
@@ -668,7 +692,7 @@ function lena_tunnel() {
 }
 
 # --- 12. Waterwall Tunnel ---
-WW_VERSION="${WW_VERSION:-v1.6.4}"
+WW_VERSION="${WW_VERSION:-v1.5.2}"
 WW_DIR="${WW_DIR:-/opt/waterwall}"
 WW_SERVICE="${WW_SERVICE:-/etc/systemd/system/waterwall.service}"
 WW_URL="https://github.com/radkesvat/WaterWall/releases/download/${WW_VERSION}/Waterwall-linux-clang-x64.zip"
@@ -1951,244 +1975,344 @@ function mtu_tool_menu() {
   done
 }
 
-# ======================= Backhaul Tunnel (Musixal/Backhaul) =======================
-BH_VERSION="${BH_VERSION:-v0.7.2}"
-BH_DIR="/opt/backhaul"
-BH_SERVICE="/etc/systemd/system/backhaul-tunnel.service"
-BH_URL="https://github.com/Musixal/Backhaul/releases/download/${BH_VERSION}/backhaul_linux_amd64.tar.gz"
+# HAProxy config used by Full Server Config (validated before it replaces the current one)
+function haproxy_write_config() {
+  local conf=/etc/haproxy/haproxy.cfg tmp
+  tmp=$(mktemp)
+  cat > "$tmp" <<'HAPCFG'
+global
+	log /dev/log	local0
+	log /dev/log	local1 notice
+	chroot /var/lib/haproxy
+	stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+	stats timeout 30s
+	user haproxy
+	group haproxy
+	daemon
+        maxconn 50000
+	# Default SSL material locations
 
-# one entry of the Backhaul "ports" list: 443 | 443-600 | 443-600:5201 | 4000=5000 | 443=1.1.1.1:5201 | 127.0.0.2:443=5201 ...
-function bh_valid_portrule() {
-  [[ "$1" =~ ^(([0-9]{1,3}\.){3}[0-9]{1,3}:)?[0-9]{1,5}(-[0-9]{1,5})?((:|=)(([0-9]{1,3}\.){3}[0-9]{1,3}:)?[0-9]{1,5})?$ ]]
-}
+	ca-base /etc/ssl/certs
+	crt-base /etc/ssl/private
 
-function bh_install_core() {
-  echo -e "${YELLOW}[*] Installing Backhaul ${BH_VERSION}...${NC}"
-  case "$(uname -m)" in
-    x86_64|amd64) ;;
-    *) echo -e "${RED}❌ This installer downloads the linux_amd64 build only (this server is $(uname -m))${NC}"; return 1 ;;
-  esac
-  apt-get update -y && apt-get install -y wget tar || { echo -e "${RED}❌ apt install failed${NC}"; return 1; }
-  mkdir -p "$BH_DIR"
-  (
-    cd "$BH_DIR" || exit 1
-    wget -q --show-progress -O backhaul_linux_amd64.tar.gz "$BH_URL" || exit 1
-    tar -xzf backhaul_linux_amd64.tar.gz || exit 1
-    chmod +x backhaul
-    rm -f backhaul_linux_amd64.tar.gz
-  ) || { echo -e "${RED}❌ Backhaul download/extract failed${NC}"; return 1; }
-  echo -e "${GREEN}[✓] Backhaul $("$BH_DIR/backhaul" -v 2>/dev/null | head -n1) installed in $BH_DIR${NC}"
-}
+	# See: https://ssl-config.mozilla.org/#server=haproxy&server-version=2.0.3&config=intermediate
+        ssl-default-bind-ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384
+        ssl-default-bind-ciphersuites TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256
+        ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
 
-# bh_write_config SIDE(iran|foreign) TRANSPORT(tcp|ws) TUNNEL_PORT PORTS_TOML IRAN_IP TOKEN WEB_PORT
-function bh_write_config() {
-  local side="$1" tr="$2" tp="$3" ports="$4" ip="$5" tok="$6" wp="$7"
-  if [ "$side" = "iran" ]; then
-    {
-      echo "[server]"
-      echo "bind_addr = \"0.0.0.0:${tp}\""
-      echo "transport = \"${tr}\""
-      [ "$tr" = "tcp" ] && echo "accept_udp = false"
-      echo "token = \"${tok}\""
-      echo "keepalive_period = 75"
-      echo "nodelay = true"
-      echo "heartbeat = 40"
-      echo "channel_size = 2048"
-      echo "sniffer = false"
-      echo "web_port = ${wp}"
-      echo "sniffer_log = \"/root/backhaul.json\""
-      echo "log_level = \"info\""
-      echo "ports = [${ports}]"
-    } > "$BH_DIR/config.toml"
+defaults
+	log	global
+	mode	http
+	option	tcplog
+	option	dontlognull
+        option  clitcpka
+        option  srvtcpka
+        timeout connect 5s
+        timeout client  1h
+        timeout server  1h
+        timeout tunnel  1h
+        timeout client-fin 30s
+        timeout server-fin 30s
+	errorfile 400 /etc/haproxy/errors/400.http
+	errorfile 403 /etc/haproxy/errors/403.http
+	errorfile 408 /etc/haproxy/errors/408.http
+	errorfile 500 /etc/haproxy/errors/500.http
+	errorfile 502 /etc/haproxy/errors/502.http
+	errorfile 503 /etc/haproxy/errors/503.http
+	errorfile 504 /etc/haproxy/errors/504.http
+listen front
+ mode tcp
+ bind *:443
+
+ tcp-request inspect-delay 5s
+ tcp-request content accept if { req_ssl_hello_type 1 }
+ use_backend panel if { req.ssl_sni -m end api.mrmobileyzd.ir }
+ use_backend tcpreality if { req.ssl_sni -m end aparat.com }
+ use_backend httpupgradetlscdn if { req.ssl_sni -m end assets.parnianmobileyazd.ir }
+ use_backend wstls if { req.ssl_sni -m end cdn.soft98-benyamin.ir } or { req.ssl_sni -m end thumbnailnx.parnianmobileyazd.ir }
+ use_backend xhttpreality if { req.ssl_sni -m end images.google.com }
+ use_backend tcprealitytwo if { req.ssl_sni -m end sesyap.com.tr }
+ use_backend tcprealitythree if { req.ssl_sni -m end www.apple.com }
+ use_backend xhttptlscdn if { req.ssl_sni -m end api.aln3.ir }
+ use_backend wstlscdnworker if { req.ssl_sni -m end parnianmobileyazdworker.pages.dev }
+ use_backend grpctls if { req.ssl_sni -m end apiv1.parnianmobileyazd.ir }
+ default_backend fallback
+
+backend panel
+ mode tcp
+ server srv1 127.0.0.1:10000
+
+backend tcpreality
+ mode tcp
+ server srv1 127.0.0.1:11000
+
+backend httpupgradetlscdn
+ mode tcp
+ server srv1 127.0.0.1:11100
+
+backend wstls
+ mode tcp
+ server srv1 127.0.0.1:11200
+
+backend xhttpreality
+ mode tcp
+ server srv1 127.0.0.1:11300
+
+backend tcprealitytwo
+ mode tcp
+ server srv1 127.0.0.1:11400
+
+backend tcprealitythree
+ mode tcp
+ server srv1 127.0.0.1:11500
+
+backend xhttptlscdn
+ mode tcp
+ server srv1 127.0.0.1:11600
+
+backend wstlscdnworker
+ mode tcp
+ server srv1 127.0.0.1:11700
+
+backend grpctls
+ mode tcp
+ server srv1 127.0.0.1:11800
+
+backend fallback
+ mode tcp
+ server srv1 127.0.0.1:13000
+
+listen subfront
+ mode tcp
+ bind *:8000
+
+ tcp-request inspect-delay 5s
+ tcp-request content accept if { req_ssl_hello_type 1 }
+
+ use_backend sub if { req.ssl_sni -m end api.mrmobileyzd.ir }
+
+backend sub
+ mode tcp
+ server srv1 127.0.0.1:10000
+HAPCFG
+  if ! haproxy -c -f "$tmp"; then
+    echo -e "${RED}[!] HAProxy config is invalid. $conf was not changed.${NC}"
+    rm -f "$tmp"; return 1
+  fi
+  [ -f "$conf" ] && [ ! -f "$conf.orig" ] && cp "$conf" "$conf.orig"
+  install -m 644 "$tmp" "$conf"; rm -f "$tmp"
+  systemctl enable haproxy >/dev/null 2>&1
+  if systemctl restart haproxy; then
+    echo -e "${GREEN}[✓] HAProxy configured and restarted${NC}"
   else
-    {
-      echo "[client]"
-      echo "remote_addr = \"${ip}:${tp}\""
-      [ "$tr" = "ws" ] && echo "edge_ip = \"\""
-      echo "transport = \"${tr}\""
-      echo "token = \"${tok}\""
-      echo "connection_pool = 8"
-      echo "aggressive_pool = false"
-      echo "keepalive_period = 75"
-      echo "dial_timeout = 10"
-      echo "nodelay = true"
-      echo "retry_interval = 3"
-      echo "sniffer = false"
-      echo "web_port = ${wp}"
-      echo "sniffer_log = \"/root/backhaul.json\""
-      echo "log_level = \"info\""
-    } > "$BH_DIR/config.toml"
+    echo -e "${RED}[!] HAProxy failed to start. Check: journalctl -u haproxy -n 30${NC}"
   fi
 }
 
-function bh_write_service() { # $1 = iran|foreign
-  local label="foreign side"; [ "$1" = "iran" ] && label="Iran side"
-  cat > "$BH_SERVICE" <<SEOF
-[Unit]
-Description=Backhaul Reverse Tunnel (${label})
-After=network-online.target
-Wants=network-online.target
+# Writes /root/node_probe.py and installs it as a service (used by Full Server Config)
+function node_probe_install() {
+  cat > /root/node_probe.py <<'NODEPROBE'
+#!/usr/bin/env python3
+"""Node probe: a tiny HTTP server that serves 1 MB of random data (for the bot's "Node test").
+No dependencies (python3 only).
 
-[Service]
-Type=simple
-WorkingDirectory=${BH_DIR}
-ExecStart=${BH_DIR}/backhaul -c ${BH_DIR}/config.toml
-Restart=always
-RestartSec=3
-LimitNOFILE=1048576
+Install on each node (one command, as root):
+    sudo python3 node_probe.py --install            # default port 8081
+    sudo python3 node_probe.py --install --port 3030
 
-[Install]
-WantedBy=multi-user.target
-SEOF
+Remove:
+    sudo python3 node_probe.py --uninstall
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SIZE = 1024 * 1024
+DATA = os.urandom(SIZE)
+LIMIT, WINDOW = 20, 60          # per client IP: 20 downloads per minute (so nobody can abuse the bandwidth)
+_hits: dict[str, list[float]] = {}
+_lock = threading.Lock()
+UNIT = "/etc/systemd/system/psgbot-probe.service"
+TARGET = "/opt/psgbot-probe/node_probe.py"
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path.split("?")[0] != "/t":
+            self.send_response(404)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        ip, now = self.client_address[0], time.time()
+        with _lock:
+            lst = [t for t in _hits.get(ip, []) if now - t < WINDOW]
+            ok = len(lst) < LIMIT
+            if ok:
+                lst.append(now)
+            _hits[ip] = lst
+        if not ok:
+            self.send_response(429)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(SIZE))
+        self.end_headers()
+        try:
+            self.wfile.write(DATA)
+        except OSError:
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+def serve(port: int):
+    ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
+
+
+def install(port: int):
+    if os.geteuid() != 0:
+        sys.exit("Run as root: sudo python3 node_probe.py --install")
+    import socket
+    subprocess.run(["systemctl", "stop", "psgbot-probe"], check=False)  # نسخه‌ی قبلیِ خودمان پورت را آزاد کند
+    t = socket.socket()
+    try:
+        t.bind(("0.0.0.0", port))
+    except OSError:
+        sys.exit(f"Port {port} is already in use on this server. See who uses it:  ss -ltnp | grep :{port}\n"
+                 f"Pick a free port, e.g.:  sudo python3 {os.path.basename(__file__)} --install --port 8082")
+    finally:
+        t.close()
+    os.makedirs(os.path.dirname(TARGET), exist_ok=True)
+    shutil.copy(os.path.abspath(__file__), TARGET)
+    open(UNIT, "w").write(
+        "[Unit]\nDescription=psgbot node probe\nAfter=network.target\n\n[Service]\n"
+        f"ExecStart=/usr/bin/python3 {TARGET} --port {port}\nRestart=always\nNoNewPrivileges=true\n\n"
+        "[Install]\nWantedBy=multi-user.target\n"
+    )
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", "psgbot-probe"], check=True)
+    subprocess.run(["systemctl", "restart", "psgbot-probe"], check=True)
+    if shutil.which("ufw"):
+        subprocess.run(["ufw", "allow", f"{port}/tcp"], check=False)
+    print(f"OK: node probe is running on port {port} (open this TCP port in your provider's firewall too).")
+    print(f"Check on this server:  curl -s -o /dev/null -w '%{{size_download}}\\n' http://127.0.0.1:{port}/t   (should print 1048576)")
+
+
+def uninstall():
+    subprocess.run(["systemctl", "disable", "--now", "psgbot-probe"], check=False)
+    for p in (UNIT, TARGET):
+        if os.path.exists(p):
+            os.remove(p)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    print("removed.")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8081)
+    ap.add_argument("--install", action="store_true")
+    ap.add_argument("--uninstall", action="store_true")
+    a = ap.parse_args()
+    if a.install:
+        install(a.port)
+    elif a.uninstall:
+        uninstall()
+    else:
+        serve(a.port)
+NODEPROBE
+  command -v python3 >/dev/null 2>&1 || apt-get install -y python3
+  python3 /root/node_probe.py --install
 }
 
-function bh_install() {
-  echo -e "\n${YELLOW}[*] Setting up Backhaul Tunnel...${NC}"
-  echo ""
-  echo -e "${YELLOW}Select Tunnel Model:${NC}"
-  echo ""
-  echo -e "${YELLOW}1. tcp${NC}"
-  echo -e "${YELLOW}2. ws${NC}"
-  echo ""
-  local T TR
-  while true; do
-    read -p "$(echo -e "${YELLOW}Choice [1-2]: ${NC}")" T
-    [[ "$T" =~ ^[12]$ ]] && break
-    echo -e "${RED}Invalid option${NC}"
-  done
-  if [ "$T" = "1" ]; then TR=tcp; else TR=ws; fi
-  echo ""
-  echo -e "${GREEN} ┇${NC}"; echo -e "${GREEN} ▼${NC}"; echo ""
-  local SIDE_N SIDE
-  while true; do
-    read -p "$(echo -e "${YELLOW}Server Side - Iran = 1 , Foreign = 2 | (e.g. 1): ${NC}")" SIDE_N
-    [[ "$SIDE_N" =~ ^[12]$ ]] && break
-    echo -e "${RED}Invalid option${NC}"
-  done
-  if [ "$SIDE_N" = "1" ]; then SIDE=iran; else SIDE=foreign; fi
-  echo ""
-  echo -e "${GREEN} ┇${NC}"; echo -e "${GREEN} ▼${NC}"; echo ""
+# --- 14. Full Server Config ---
+function full_server_config() {
+  echo -e "\n${YELLOW}[*] Step 1: Updating & Upgrading...${NC}"
+  # noninteractive: don't stop on package questions, keep existing config files
+  if ! { apt update && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFOLD=1 apt -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade; }; then
+    echo -e "${RED}[!] apt update/upgrade failed. Full Server Config stopped.${NC}"
+    read -n 1 -s -r -p $'\nPress any key to return...'
+    return 1
+  fi
 
-  local TP WP IRAN_IP TOK PORTS_RAW PORTS_TOML="" rule ok rules lp
-  ww_ask_port "Tunnel Port (e.g. 3080)" 3080 TP
-  echo ""
-  if [ "$SIDE" = "iran" ]; then
-    while true; do
-      read -r -p "$(echo -e "${YELLOW}Config Port(s) users connect to, comma separated (e.g. 443 or 443,2083 or 443-600) [3832]: ${NC}")" PORTS_RAW
-      PORTS_RAW="${PORTS_RAW:-3832}"
-      PORTS_RAW="${PORTS_RAW// /}"
-      PORTS_TOML=""; ok=1
-      IFS=',' read -ra rules <<< "$PORTS_RAW"
-      for rule in "${rules[@]}"; do
-        if bh_valid_portrule "$rule"; then PORTS_TOML="${PORTS_TOML:+$PORTS_TOML, }\"$rule\""; else ok=0; echo -e "${RED}Invalid port rule: $rule${NC}"; fi
-      done
-      [ "$ok" = "1" ] && [ -n "$PORTS_TOML" ] && break
-    done
-    echo ""
+  echo -e "\n${YELLOW}[*] Step 2: Loading nf_conntrack...${NC}"
+  modprobe nf_conntrack || echo -e "${RED}[!] modprobe nf_conntrack failed${NC}"
+  lsmod | grep nf_conntrack || echo -e "${RED}[!] nf_conntrack is not listed in lsmod${NC}"
+
+  echo -e "\n${YELLOW}[*] Step 3: Loading nf_conntrack on every boot...${NC}"
+  echo "nf_conntrack" > /etc/modules-load.d/conntrack.conf && echo -e "${GREEN}[✓] /etc/modules-load.d/conntrack.conf saved${NC}"
+
+  echo -e "\n${YELLOW}[*] Step 4: Applying sysctl settings...${NC}"
+  sysctl --system
+
+  echo -e "\n${YELLOW}[*] Step 5: Checking systemd-modules-load...${NC}"
+  systemctl status systemd-modules-load --no-pager
+
+  echo -e "\n${YELLOW}[*] Step 6: Writing network settings to /etc/sysctl.conf...${NC}"
+  # same values as menu option 2: no duplicates, different values get replaced
+  optimize_network
+
+  echo -e "\n${YELLOW}[*] Step 7: Changing SSH port to 57160...${NC}"
+  change_ssh_port 57160
+
+  echo -e "\n${YELLOW}[*] Step 8: Setting root password...${NC}"
+  if echo 'root:1982Gonzoi!@#' | chpasswd; then
+    echo -e "${GREEN}[✓] Root password changed${NC}"
   else
-    ww_ask_ip "Iran Server IP" IRAN_IP
-    echo ""
+    echo -e "${RED}[!] Could not change root password${NC}"
   fi
-  ww_ask_secret "Token (same on both sides)" TOK
-  echo ""
-  while true; do
-    read -p "$(echo -e "${YELLOW}Web Port (monitoring, 0 = disabled) [2060]: ${NC}")" WP
-    WP="${WP:-2060}"
-    [[ "$WP" =~ ^[0-9]+$ ]] && [ "$WP" -le 65535 ] && break
-    echo -e "${RED}Invalid port${NC}"
-  done
 
-  systemctl stop backhaul-tunnel 2>/dev/null || true
-  if [ ! -x "$BH_DIR/backhaul" ]; then
-    if ! bh_install_core; then read -p "Press any key to continue..." -n1; return 1; fi
+  echo -e "\n${YELLOW}[*] Step 9: Installing HAProxy...${NC}"
+  if DEBIAN_FRONTEND=noninteractive apt install -y haproxy; then
+    echo -e "${GREEN}[✓] HAProxy installed${NC}"
+
+    echo -e "\n${YELLOW}[*] Step 10: Writing HAProxy config...${NC}"
+    haproxy_write_config
   else
-    echo -e "${CYAN}[i] Backhaul already installed (use 'Update Core' to re-download)${NC}"
+    echo -e "${RED}[!] HAProxy installation failed${NC}"
   fi
 
-  bh_write_config "$SIDE" "$TR" "$TP" "$PORTS_TOML" "$IRAN_IP" "$TOK" "$WP"
-  bh_write_service "$SIDE"
-
-  if [ "$SIDE" = "iran" ] && command -v ufw >/dev/null 2>&1; then
-    ufw allow "$TP"/tcp >/dev/null 2>&1 || true
-    IFS=',' read -ra rules <<< "$PORTS_RAW"
-    for rule in "${rules[@]}"; do
-      if [[ "$rule" == *=* ]]; then lp="${rule%%=*}"; lp="${lp##*:}"; else lp="${rule%%:*}"; fi
-      ufw allow "${lp//-/:}"/tcp >/dev/null 2>&1 || true
-    done
-  fi
-
-  systemctl daemon-reload
-  systemctl enable backhaul-tunnel
-  systemctl restart backhaul-tunnel || echo -e "${RED}Failed To Start Service!${NC}"
-
-  sleep 2
-  echo ""
-  if systemctl is-active --quiet backhaul-tunnel; then
-    echo -e "${BLUE}✅ Done! Backhaul Tunnel ($TR) Is Running${NC}"
+  echo -e "\n${YELLOW}[*] Step 11: Setting MSS to 1250...${NC}"
+  # MSS clamp only (interface MTU is not changed); stays after reboot
+  if mss_install_local 1250; then
+    echo -e "${GREEN}[✓] MSS set to 1250${NC}"
   else
-    echo -e "${RED}❌ Service is not running. Check: journalctl -u backhaul-tunnel -n 50${NC}"
+    echo -e "${RED}[!] Could not set MSS${NC}"
   fi
-  if [ "$SIDE" = "iran" ]; then
-    echo -e "${CYAN}[i] Now set up the Foreign side with the same model, tunnel port and token.${NC}"
-  fi
-  read -p "Press any key to continue..." -n1
-}
 
-function backhaul_tunnel_menu() {
-  while true; do
-    clear
-    echo -e "${YELLOW}===============================${NC}"
-    echo -e "${YELLOW}       Backhaul Tunnel         ${NC}"
-    echo -e "${YELLOW}===============================${NC}"
-    echo ""
-    echo "1. Install / ReConfig"
-    echo "2. Restart"
-    echo "3. Stop"
-    echo "4. Status"
-    echo "5. Logs"
-    echo "6. Edit Config"
-    echo "7. Update Core"
-    echo "8. Uninstall"
-    echo ""
-    echo "9. Return"
-    echo ""
-    read -p "$(echo -e "${YELLOW}Choice: ${NC}")" bh_choice
-    case $bh_choice in
-      1) bh_install ;;
-      2) systemctl daemon-reload && systemctl restart backhaul-tunnel && echo -e "${BLUE}✅ Service Restarted${NC}" || echo -e "${RED}❌ Failed${NC}"
-         read -p "Press any key to continue..." -n1 ;;
-      3) systemctl stop backhaul-tunnel && systemctl disable backhaul-tunnel
-         echo -e "${RED}🛑 Tunnel Stopped${NC}"
-         read -p "Press any key to continue..." -n1 ;;
-      4) clear; systemctl status backhaul-tunnel --no-pager
-         echo ""
-         journalctl -u backhaul-tunnel -n 10 --no-pager
-         read -p "Press any key to continue..." -n1 ;;
-      5) echo "Press Ctrl+C to exit logs..."
-         trap ':' INT
-         journalctl -u backhaul-tunnel -f
-         trap - INT ;;
-      6) if [ -f "$BH_DIR/config.toml" ]; then
-           nano "$BH_DIR/config.toml"
-           systemctl restart backhaul-tunnel && echo -e "${BLUE}✅ Edited & Restarted${NC}"
-         else
-           echo -e "${RED}❌ Config Not Found. Install First${NC}"
-         fi
-         read -p "Press any key to continue..." -n1 ;;
-      7) systemctl stop backhaul-tunnel 2>/dev/null || true
-         bh_install_core && systemctl start backhaul-tunnel && echo -e "${BLUE}✅ Core Updated ($BH_VERSION)${NC}"
-         read -p "Press any key to continue..." -n1 ;;
-      8) systemctl stop backhaul-tunnel 2>/dev/null || true
-         systemctl disable backhaul-tunnel 2>/dev/null || true
-         rm -f "$BH_SERVICE"
-         cd / && rm -rf "$BH_DIR"
-         systemctl daemon-reload || true
-         echo -e "${RED}❌ Backhaul Tunnel Uninstalled${NC}"
-         read -p "Press any key to continue..." -n1 ;;
-      9) break ;;
-      *) echo "Invalid option"; sleep 1 ;;
-    esac
-  done
+  echo -e "\n${YELLOW}[*] Step 12: Installing Node Probe...${NC}"
+  if node_probe_install; then
+    echo -e "${GREEN}[✓] Node Probe installed (/root/node_probe.py)${NC}"
+  else
+    echo -e "${RED}[!] Node Probe installation failed${NC}"
+  fi
+
+  read -n 1 -s -r -p $'\nPress any key to return...'
 }
 
 # --- Main Menu ---
@@ -2215,7 +2339,7 @@ function main_menu() {
     echo -e "${CYAN}11)${NC} Change DNS"
     echo -e "${CYAN}12)${NC} Waterwall Tunnel (New)"
     echo -e "${CYAN}13)${NC} MTU Test + MSS Clamp"
-    echo -e "${CYAN}14)${NC} Backhaul Tunnel (New)"
+    echo -e "${CYAN}14)${NC} Full Server Config"
     echo -e "${CYAN}0)${NC} Exit"
     echo ""
     echo -e "${YELLOW}===========================================${NC}"
@@ -2237,7 +2361,7 @@ function main_menu() {
       11) change_dns ;;
       12) waterwall_menu ;;
       13) mtu_tool_menu ;;
-      14) backhaul_tunnel_menu ;;
+      14) full_server_config ;;
       0) exit 0 ;;
       *) echo "Invalid option"; sleep 1 ;;
     esac
