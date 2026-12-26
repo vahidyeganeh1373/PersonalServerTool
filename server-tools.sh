@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.3.9"
+VERSION="0.4.3"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 
 # Colors
