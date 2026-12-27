@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.4.3"
+VERSION="0.3.9"
 SERVER_IP=$(hostname -I | awk '{print $1}')
 
 # Colors
@@ -692,7 +692,7 @@ function lena_tunnel() {
 }
 
 # --- 12. Waterwall Tunnel ---
-WW_VERSION="${WW_VERSION:-v1.6.4}"
+WW_VERSION="${WW_VERSION:-v1.5.2}"
 WW_DIR="${WW_DIR:-/opt/waterwall}"
 WW_SERVICE="${WW_SERVICE:-/etc/systemd/system/waterwall.service}"
 WW_URL="https://github.com/radkesvat/WaterWall/releases/download/${WW_VERSION}/Waterwall-linux-clang-x64.zip"
@@ -734,17 +734,46 @@ function ww_ask_secret() { # $1=prompt $2=varname
   done
 }
 
+# standard build needs a modern x86-64 CPU (AVX2 class); older CPUs/VPSs need the "old-cpu" build
+function ww_pick_asset() {
+  local f flag ok=1
+  f=$(grep -m1 '^flags' "${CPUINFO_FILE:-/proc/cpuinfo}" 2>/dev/null)
+  for flag in avx avx2 bmi1 bmi2 fma movbe f16c xsave; do
+    [[ " $f " == *" $flag "* ]] || ok=0
+  done
+  [[ " $f " == *" abm "* || " $f " == *" lzcnt "* ]] || ok=0   # lzcnt shows up as "abm" on most CPUs
+  if [ "$ok" = "1" ]; then echo "Waterwall-linux-clang-x64"; else echo "Waterwall-linux-gcc-x64-old-cpu"; fi
+}
+
+function ww_download_asset() { # $1 = asset name (without .zip)
+  local url="https://github.com/radkesvat/WaterWall/releases/download/${WW_VERSION}/$1.zip"
+  echo -e "${CYAN}[i] Downloading $1 ...${NC}"
+  (
+    cd "$WW_DIR" || exit 1
+    rm -f ww.zip Waterwall
+    curl -L -f -o ww.zip "$url" || exit 1
+    unzip -o ww.zip || exit 1
+    chmod +x "$WW_DIR/Waterwall"
+    rm -f ww.zip
+  )
+}
+
 function ww_install_core() {
   echo -e "${YELLOW}[*] Installing Waterwall core ${WW_VERSION}...${NC}"
   apt-get update -y && apt-get install -y unzip curl libatomic1 || { echo -e "${RED}❌ apt install failed${NC}"; return 1; }
   mkdir -p "$WW_DIR/configs" "$WW_DIR/logs"
-  (
-    cd "$WW_DIR" || exit 1
-    curl -L -f -o ww.zip "$WW_URL" || exit 1
-    unzip -o ww.zip || exit 1
-    chmod +x Waterwall
-    rm -f ww.zip
-  ) || { echo -e "${RED}❌ Waterwall core install failed${NC}"; return 1; }
+  local asset; asset=$(ww_pick_asset)
+  echo -e "${CYAN}[i] CPU check -> build: $asset${NC}"
+  ww_download_asset "$asset" || { echo -e "${RED}❌ Waterwall core install failed${NC}"; return 1; }
+  chmod +x "$WW_DIR/Waterwall"
+  # safety net: if the binary still says the CPU is too old, switch to the old-cpu build
+  local probe; probe=$(cd "$(mktemp -d)" && timeout 5 "$WW_DIR/Waterwall" 2>&1 | head -n 8)
+  if [[ "$probe" == *"newer x86-64 CPU"* ]] && [ "$asset" != "Waterwall-linux-gcc-x64-old-cpu" ]; then
+    echo -e "${YELLOW}[!] This CPU is too old for $asset, switching to the old-cpu build${NC}"
+    ww_download_asset "Waterwall-linux-gcc-x64-old-cpu" || { echo -e "${RED}❌ Waterwall core install failed${NC}"; return 1; }
+    chmod +x "$WW_DIR/Waterwall"
+  fi
+  return 0
 }
 
 # --- Waterwall templates (exact tested configs; only ports/IPs/secrets are tokens) ---
@@ -1604,6 +1633,7 @@ function ww_install() {
     if ! ww_install_core; then read -p "Press any key to continue..." -n1; return 1; fi
   else
     mkdir -p "$WW_DIR/configs" "$WW_DIR/logs"
+    chmod +x "$WW_DIR/Waterwall"
     echo -e "${CYAN}[i] Waterwall core already installed (use 'Update Core' to replace)${NC}"
   fi
 
